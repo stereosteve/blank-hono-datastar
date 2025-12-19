@@ -1,0 +1,18 @@
+{
+  "name": "dstar",
+  "module": "index.ts",
+  "type": "module",
+  "private": true,
+  "devDependencies": {
+    "@types/bun": "latest"
+  },
+  "peerDependencies": {
+    "typescript": "^5"
+  },
+  "dependencies": {
+    "hono": "^4.11.1"
+  },
+  "scripts": {
+    "dev": "bun --watch index.tsx"
+  }
+}
