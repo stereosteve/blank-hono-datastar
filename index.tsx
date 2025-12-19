@@ -1,5 +1,6 @@
 import { Hono } from 'hono'
 import type { FC } from 'hono/jsx'
+import { ServerSentEventGenerator } from '@starfederation/datastar-sdk/web'
 
 const app = new Hono()
 
@@ -22,7 +23,8 @@ const View = () => {
   return (
     <Layout title="home">
       <h1>home</h1>
-      <button data-on:click="alert('I’m sorry, Dave. I’m afraid I can’t do that.')">
+      <div id="hal">todo</div>
+      <button data-on:click="@get('/live')">
         Open the pod bay doors, HAL.
       </button>
     </Layout>
@@ -31,6 +33,25 @@ const View = () => {
 
 app.get('/', (c) => {
   return c.html(<View />)
+})
+
+app.get('/live', (c) => {
+  return ServerSentEventGenerator.stream(
+    async (stream) => {
+      stream.patchElements(`<div id="hal">Hello ${new Date()}</div>`)
+
+      const x = setInterval(() => {
+        try {
+          const upd = `<div id="hal">boop ${new Date()}</div>`
+          console.log(upd)
+          stream.patchElements(upd)
+        } catch (e) {
+          clearInterval(x)
+        }
+      }, 1000)
+    },
+    { keepalive: true }
+  )
 })
 
 const port = process.env.PORT || '4121'
