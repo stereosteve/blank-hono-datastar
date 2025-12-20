@@ -10,6 +10,7 @@
     "typescript": "^5"
   },
   "dependencies": {
+    "@google-cloud/storage": "^7.18.0",
     "@starfederation/datastar-sdk": "^1.0.0-RC.3",
     "hono": "^4.11.1"
   },
