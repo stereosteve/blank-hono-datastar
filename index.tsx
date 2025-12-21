@@ -13,6 +13,19 @@ const Layout: FC = (props) => {
           type="module"
           src="https://cdn.jsdelivr.net/gh/starfederation/datastar@1.0.0-RC.7/bundles/datastar.js"
         ></script>
+
+        <link
+          href="https://cdn.jsdelivr.net/npm/beercss@3.13.1/dist/cdn/beer.min.css"
+          rel="stylesheet"
+        />
+        <script
+          type="module"
+          src="https://cdn.jsdelivr.net/npm/beercss@3.13.1/dist/cdn/beer.min.js"
+        ></script>
+        <script
+          type="module"
+          src="https://cdn.jsdelivr.net/npm/material-dynamic-colors@1.1.2/dist/cdn/material-dynamic-colors.min.js"
+        ></script>
       </head>
       <body>{props.children}</body>
     </html>
