@@ -4,6 +4,7 @@ import { ServerSentEventGenerator } from '@starfederation/datastar-sdk/web'
 import { streamText } from 'ai'
 import { google } from '@ai-sdk/google'
 import { marked } from 'marked'
+import { filesRoutes } from './routes/files'
 
 const app = new Hono()
 
@@ -86,7 +87,11 @@ const ChatView = () => {
   return (
     <Layout title="Chat">
       <div
-        data-signals={JSON.stringify({ messages: [], input: '', thinking: false })}
+        data-signals={JSON.stringify({
+          messages: [],
+          input: '',
+          thinking: false,
+        })}
         style="max-width: 600px; margin: 0 auto;"
       >
         <h1>Chat</h1>
@@ -151,7 +156,11 @@ app.post('/chat/send', async (c) => {
         { role: 'assistant', content: assistantContent },
       ]
       stream.patchSignals(
-        JSON.stringify({ messages: updatedMessages, input: '', thinking: false })
+        JSON.stringify({
+          messages: updatedMessages,
+          input: '',
+          thinking: false,
+        })
       )
       stream.patchElements(renderMessages(updatedMessages))
     }
@@ -205,6 +214,8 @@ function Markdown({ content }: { content: string }) {
     />
   )
 }
+
+app.route('', filesRoutes)
 
 const port = process.env.PORT || '4121'
 
