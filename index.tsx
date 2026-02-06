@@ -9,6 +9,7 @@ import { Markdown } from './components/Markdown'
 import { agentRoutes } from './routes/agent'
 import { broadcastRoutes } from './routes/broadcast'
 import { Layout } from './routes/layout'
+import { piRoutes } from './routes/pi'
 
 const app = new Hono()
 
@@ -98,6 +99,7 @@ app.get('/simulate', async (c) => {
 app.route('', filesRoutes)
 app.route('', agentRoutes)
 app.route('', broadcastRoutes)
+app.route('', piRoutes)
 
 const port = process.env.PORT || '4121'
 
