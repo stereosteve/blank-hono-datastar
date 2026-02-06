@@ -1,4 +1,5 @@
 import { Hono } from 'hono'
+import { getCookie, setCookie } from 'hono/cookie'
 import { ServerSentEventGenerator } from '@starfederation/datastar-sdk/web'
 import { Layout } from './layout'
 import {
@@ -337,11 +338,81 @@ function patchAll(stream: any, state: ThreadState) {
   stream.patchElements(renderEvents(state))
 }
 
-const ThreadView = ({ thread }: { thread: string }) => {
+async function dispatchUserMessageToAgent(
+  state: ThreadState,
+  name: string,
+  input: string
+) {
+  try {
+    const textForAgent = `Message from ${name}: ${input}`
+    if (state.session.isStreaming) {
+      await state.session.sendUserMessage(textForAgent, {
+        deliverAs: 'followUp',
+      })
+      state.events.push({
+        id: uid(),
+        at: Date.now(),
+        label: 'Message queued as follow-up',
+      })
+      broadcast(state)
+    } else {
+      await state.session.sendUserMessage(textForAgent)
+    }
+  } catch (error) {
+    state.events.push({
+      id: uid(),
+      at: Date.now(),
+      label: `Error: ${error instanceof Error ? error.message : 'unknown error'}`,
+    })
+    broadcast(state)
+  }
+}
+
+const NamePromptView = ({
+  thread,
+  error,
+}: {
+  thread: string
+  error?: string
+}) => {
+  return (
+    <Layout title={`pi/${thread} - set name`}>
+      <div style="max-width: 520px; margin: 40px auto; font-family: sans-serif;">
+        <h1>Welcome to Pi Thread: {thread}</h1>
+        <p>Please tell us your name before joining this thread.</p>
+
+        <form
+          method="post"
+          action={`/pi/${thread}/name`}
+          style="display: flex; gap: 8px; margin-top: 16px;"
+        >
+          <input
+            name="name"
+            placeholder="Your name"
+            style="padding: 8px; flex: 1;"
+          />
+          <button type="submit">Continue</button>
+        </form>
+
+        <div style="min-height: 20px; color: #b71c1c; margin-top: 10px;">
+          {error || ''}
+        </div>
+      </div>
+    </Layout>
+  )
+}
+
+const ThreadView = ({ thread, currentName }: { thread: string; currentName: string }) => {
   return (
     <Layout title={`pi/${thread}`}>
-      <div style="max-width: 900px; margin: 20px auto; font-family: sans-serif;">
+      <div
+        style="max-width: 900px; margin: 20px auto; font-family: sans-serif;"
+        data-signals={JSON.stringify({ input: '', error: '' })}
+      >
         <h1>Pi Thread: {thread}</h1>
+        <div style="font-size: 13px; color: #444; margin-bottom: 10px;">
+          You are: <strong>{currentName}</strong>
+        </div>
 
         <div id="pi-status">Connecting…</div>
         <div id="pi-participants" style="margin-bottom: 10px;">
@@ -350,22 +421,19 @@ const ThreadView = ({ thread }: { thread: string }) => {
 
         <form
           id="pi-form"
+          data-on:submit__prevent={`@post('/pi/${thread}/send')`}
           style="display: flex; gap: 8px; margin-bottom: 12px;"
         >
           <input
-            id="pi-name"
-            placeholder="Your name (required first message)"
-            style="padding: 8px; width: 220px;"
-          />
-          <input
             id="pi-input"
+            data-bind="input"
             placeholder="Message"
             style="padding: 8px; flex: 1;"
           />
           <button type="submit">Send</button>
         </form>
 
-        <div id="pi-error" style="min-height: 20px; color: #b71c1c;"></div>
+        <div id="pi-error" style="min-height: 20px; color: #b71c1c;" data-text="$error"></div>
 
         <h3>Conversation</h3>
         <div
@@ -379,60 +447,6 @@ const ThreadView = ({ thread }: { thread: string }) => {
         <div id="pi-events">Loading…</div>
 
         <div data-init={`@get('/pi/${thread}/stream')`} />
-
-        <script
-          dangerouslySetInnerHTML={{
-            __html: `
-(() => {
-  const thread = ${JSON.stringify(thread)};
-  const nameKey = 'pi:name:' + thread;
-  const form = document.getElementById('pi-form');
-  const nameInput = document.getElementById('pi-name');
-  const input = document.getElementById('pi-input');
-  const errorEl = document.getElementById('pi-error');
-
-  const savedName = localStorage.getItem(nameKey) || '';
-  if (savedName) nameInput.value = savedName;
-
-  form?.addEventListener('submit', async (e) => {
-    e.preventDefault();
-    const name = (nameInput?.value || '').trim();
-    const text = (input?.value || '').trim();
-
-    if (!name) {
-      errorEl.textContent = 'Please tell everyone your name before sending your first message.';
-      return;
-    }
-    if (!text) {
-      errorEl.textContent = 'Message cannot be empty.';
-      return;
-    }
-
-    errorEl.textContent = '';
-
-    try {
-      const res = await fetch('/pi/' + encodeURIComponent(thread) + '/send', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ name, input: text }),
-      });
-
-      if (!res.ok) {
-        const data = await res.json().catch(() => ({}));
-        errorEl.textContent = data?.error || 'Failed to send message.';
-        return;
-      }
-
-      localStorage.setItem(nameKey, name);
-      input.value = '';
-    } catch (err) {
-      errorEl.textContent = err instanceof Error ? err.message : 'Failed to send message.';
-    }
-  });
-})();
-            `,
-          }}
-        />
       </div>
     </Layout>
   )
@@ -440,7 +454,31 @@ const ThreadView = ({ thread }: { thread: string }) => {
 
 app.get('/pi/:thread', (c) => {
   const thread = c.req.param('thread')
-  return c.html(<ThreadView thread={thread} />)
+  const error = c.req.query('error')
+  const currentName = String(getCookie(c, 'pi_user_name') || '').trim()
+  if (!currentName) {
+    return c.html(<NamePromptView thread={thread} error={error} />)
+  }
+  return c.html(<ThreadView thread={thread} currentName={currentName} />)
+})
+
+app.post('/pi/:thread/name', async (c) => {
+  const thread = c.req.param('thread')
+  const body = await c.req.parseBody()
+  const name = String(body?.name || '').trim()
+
+  if (!name) {
+    return c.redirect(`/pi/${encodeURIComponent(thread)}?error=${encodeURIComponent('Name is required.')}`)
+  }
+
+  setCookie(c, 'pi_user_name', name, {
+    path: '/',
+    maxAge: 60 * 60 * 24 * 365,
+    sameSite: 'Lax',
+    httpOnly: false,
+  })
+
+  return c.redirect(`/pi/${encodeURIComponent(thread)}`)
 })
 
 app.get('/pi/:thread/stream', async (c) => {
@@ -469,14 +507,27 @@ app.post('/pi/:thread/send', async (c) => {
   const state = await getThreadState(thread)
 
   const body = await c.req.json().catch(() => ({}))
-  const name = String(body?.name || '').trim()
+  const name = String(getCookie(c, 'pi_user_name') || '').trim()
   const input = String(body?.input || '').trim()
 
   if (!name) {
-    return c.json({ error: 'Please provide your name first.' }, 400)
+    return ServerSentEventGenerator.stream(async (stream) => {
+      stream.patchSignals(
+        JSON.stringify({
+          error: 'Name is not set. Refresh and set your name first.',
+        })
+      )
+    })
   }
+
   if (!input) {
-    return c.json({ error: 'Message cannot be empty.' }, 400)
+    return ServerSentEventGenerator.stream(async (stream) => {
+      stream.patchSignals(
+        JSON.stringify({
+          error: 'Message cannot be empty.',
+        })
+      )
+    })
   }
 
   state.participants.add(name)
@@ -494,38 +545,16 @@ app.post('/pi/:thread/send', async (c) => {
   })
   broadcast(state)
 
-  try {
-    const textForAgent = `Message from ${name}: ${input}`
-    if (state.session.isStreaming) {
-      await state.session.sendUserMessage(textForAgent, {
-        deliverAs: 'followUp',
-      })
-      state.events.push({
-        id: uid(),
-        at: Date.now(),
-        label: 'Message queued as follow-up',
-      })
-      broadcast(state)
-    } else {
-      await state.session.sendUserMessage(textForAgent)
-    }
+  dispatchUserMessageToAgent(state, name, input)
 
-    return c.json({ ok: true })
-  } catch (error) {
-    state.events.push({
-      id: uid(),
-      at: Date.now(),
-      label: `Error: ${error instanceof Error ? error.message : 'unknown error'}`,
-    })
-    broadcast(state)
-    return c.json(
-      {
-        error:
-          error instanceof Error ? error.message : 'Failed to send message',
-      },
-      500
+  return ServerSentEventGenerator.stream(async (stream) => {
+    stream.patchSignals(
+      JSON.stringify({
+        input: '',
+        error: '',
+      })
     )
-  }
+  })
 })
 
 export const piRoutes = app
