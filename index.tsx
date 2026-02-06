@@ -7,23 +7,10 @@ import { marked } from 'marked'
 import { filesRoutes } from './routes/files'
 import { Markdown } from './components/Markdown'
 import { agentRoutes } from './routes/agent'
+import { broadcastRoutes } from './routes/broadcast'
+import { Layout } from './routes/layout'
 
 const app = new Hono()
-
-const Layout: FC = (props) => {
-  return (
-    <html>
-      <head>
-        <title>{props.title || 'wip'}</title>
-        <script
-          type="module"
-          src="https://cdn.jsdelivr.net/gh/starfederation/datastar@1.0.0-RC.7/bundles/datastar.js"
-        ></script>
-      </head>
-      <body>{props.children}</body>
-    </html>
-  )
-}
 
 const View = () => {
   return (
@@ -32,10 +19,12 @@ const View = () => {
       <div id="hal" style="max-height: 400px; overflow-y: auto;">
         todo
       </div>
-      <button data-on:click="@get('/poem')">
+      <button class="btn" data-on:click="@get('/poem')">
         Open the pod bay doors, HAL.
       </button>
-      <button data-on:click="@get('/simulate')">Simulate</button>
+      <button class="btn" data-on:click="@get('/simulate')">
+        Simulate
+      </button>
     </Layout>
   )
 }
@@ -108,6 +97,7 @@ app.get('/simulate', async (c) => {
 
 app.route('', filesRoutes)
 app.route('', agentRoutes)
+app.route('', broadcastRoutes)
 
 const port = process.env.PORT || '4121'
 
