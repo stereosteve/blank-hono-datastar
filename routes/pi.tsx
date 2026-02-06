@@ -1,8 +1,13 @@
 import { Hono } from 'hono'
 import { ServerSentEventGenerator } from '@starfederation/datastar-sdk/web'
 import { Layout } from './layout'
-import { createAgentSession, SessionManager, type AgentSession } from '@mariozechner/pi-coding-agent'
+import {
+  createAgentSession,
+  SessionManager,
+  type AgentSession,
+} from '@mariozechner/pi-coding-agent'
 import { EventEmitter } from 'events'
+import { join } from 'path'
 import { Markdown } from '../components/Markdown'
 
 const app = new Hono()
@@ -42,6 +47,66 @@ function uid() {
   return crypto.randomUUID()
 }
 
+function threadSessionDir(threadId: string) {
+  return join(
+    process.cwd(),
+    '.data',
+    'pi-sessions',
+    encodeURIComponent(threadId)
+  )
+}
+
+function extractUserText(content: any): string {
+  if (typeof content === 'string') return content
+  if (!Array.isArray(content)) return ''
+  return content
+    .map((part) => (part?.type === 'text' ? part.text || '' : ''))
+    .join('')
+}
+
+function parseUserSenderAndMessage(text: string): {
+  sender: string
+  content: string
+} {
+  const match = text.match(/^Message from (.+?):\s([\s\S]*)$/)
+  if (!match) return { sender: 'User', content: text }
+  const sender = (match[1] ?? '').trim() || 'User'
+  const content = match[2] ?? ''
+  return { sender, content }
+}
+
+function hydrateTimelineFromSession(state: ThreadState) {
+  for (const msg of state.session.messages as any[]) {
+    if (!msg) continue
+
+    if (msg.role === 'user') {
+      const raw = extractUserText(msg.content)
+      if (!raw.trim()) continue
+      const parsed = parseUserSenderAndMessage(raw)
+      state.participants.add(parsed.sender)
+      state.messages.push({
+        id: uid(),
+        role: 'user',
+        sender: parsed.sender,
+        content: parsed.content,
+        at: typeof msg.timestamp === 'number' ? msg.timestamp : Date.now(),
+      })
+    }
+
+    if (msg.role === 'assistant') {
+      const text = extractMessageText(msg)
+      if (!text.trim()) continue
+      state.messages.push({
+        id: uid(),
+        role: 'assistant',
+        sender: 'Pi',
+        content: text,
+        at: typeof msg.timestamp === 'number' ? msg.timestamp : Date.now(),
+      })
+    }
+  }
+}
+
 async function getThreadState(threadId: string): Promise<ThreadState> {
   let existing = threads.get(threadId)
   if (existing) return existing
@@ -57,7 +122,10 @@ async function createThreadState(threadId: string): Promise<ThreadState> {
 
   const { session } = await createAgentSession({
     cwd: process.cwd(),
-    sessionManager: SessionManager.inMemory(),
+    sessionManager: SessionManager.continueRecent(
+      process.cwd(),
+      threadSessionDir(threadId)
+    ),
   })
 
   const state: ThreadState = {
@@ -69,15 +137,23 @@ async function createThreadState(threadId: string): Promise<ThreadState> {
     participants: new Set(),
   }
 
+  hydrateTimelineFromSession(state)
+
   session.subscribe((event) => {
     switch (event.type) {
       case 'agent_start':
         state.events.push({ id: uid(), at: Date.now(), label: 'Agent started' })
         break
       case 'agent_end':
-        state.events.push({ id: uid(), at: Date.now(), label: 'Agent finished' })
+        state.events.push({
+          id: uid(),
+          at: Date.now(),
+          label: 'Agent finished',
+        })
         if (state.currentAssistantId) {
-          const msg = state.messages.find((m) => m.id === state.currentAssistantId)
+          const msg = state.messages.find(
+            (m) => m.id === state.currentAssistantId
+          )
           if (msg) msg.streaming = false
           state.currentAssistantId = undefined
         }
@@ -114,7 +190,9 @@ async function createThreadState(threadId: string): Promise<ThreadState> {
           })
         }
 
-        const msg = state.messages.find((m) => m.id === state.currentAssistantId)
+        const msg = state.messages.find(
+          (m) => m.id === state.currentAssistantId
+        )
         if (msg) {
           msg.content += delta
           msg.streaming = true
@@ -127,7 +205,9 @@ async function createThreadState(threadId: string): Promise<ThreadState> {
 
         const finalContent = extractMessageText(message)
         if (state.currentAssistantId) {
-          const msg = state.messages.find((m) => m.id === state.currentAssistantId)
+          const msg = state.messages.find(
+            (m) => m.id === state.currentAssistantId
+          )
           if (msg) {
             msg.content = finalContent || msg.content
             msg.streaming = false
@@ -153,7 +233,9 @@ async function createThreadState(threadId: string): Promise<ThreadState> {
   state.events.push({
     id: uid(),
     at: Date.now(),
-    label: `Thread '${threadId}' created`,
+    label: state.session.sessionFile
+      ? `Thread '${threadId}' ready (${state.messages.length} restored messages)`
+      : `Thread '${threadId}' ready`,
   })
 
   return state
@@ -180,7 +262,10 @@ function extractMessageText(message: any): string {
 
 function renderMessages(state: ThreadState) {
   return (
-    <div id="pi-messages" style="display: flex; flex-direction: column; gap: 10px;">
+    <div
+      id="pi-messages"
+      style="display: flex; flex-direction: column; gap: 10px;"
+    >
       {state.messages.length === 0 ? (
         <div style="color: #666;">No messages yet.</div>
       ) : (
@@ -206,7 +291,10 @@ function renderMessages(state: ThreadState) {
 
 function renderEvents(state: ThreadState) {
   return (
-    <div id="pi-events" style="border: 1px solid #ddd; border-radius: 6px; padding: 10px; max-height: 180px; overflow-y: auto;">
+    <div
+      id="pi-events"
+      style="border: 1px solid #ddd; border-radius: 6px; padding: 10px; max-height: 180px; overflow-y: auto;"
+    >
       {state.events.slice(-20).map((e) => (
         <div style="font-size: 12px; color: #666; margin-bottom: 4px;">
           {nowLabel(e.at)} — {e.label}
@@ -219,14 +307,20 @@ function renderEvents(state: ThreadState) {
 function renderParticipants(state: ThreadState) {
   return (
     <div id="pi-participants" style="font-size: 13px; color: #444;">
-      Participants: {state.participants.size > 0 ? Array.from(state.participants).join(', ') : 'none yet'}
+      Participants:{' '}
+      {state.participants.size > 0
+        ? Array.from(state.participants).join(', ')
+        : 'none yet'}
     </div>
   ).toString()
 }
 
 function renderStatus(state: ThreadState) {
   return (
-    <div id="pi-status" style="font-size: 13px; color: #444; margin-bottom: 8px;">
+    <div
+      id="pi-status"
+      style="font-size: 13px; color: #444; margin-bottom: 8px;"
+    >
       {state.session.isStreaming ? 'Agent is working…' : 'Agent is idle'}
     </div>
   ).toString()
@@ -250,18 +344,36 @@ const ThreadView = ({ thread }: { thread: string }) => {
         <h1>Pi Thread: {thread}</h1>
 
         <div id="pi-status">Connecting…</div>
-        <div id="pi-participants" style="margin-bottom: 10px;">Participants: none yet</div>
+        <div id="pi-participants" style="margin-bottom: 10px;">
+          Participants: none yet
+        </div>
 
-        <form id="pi-form" style="display: flex; gap: 8px; margin-bottom: 12px;">
-          <input id="pi-name" placeholder="Your name (required first message)" style="padding: 8px; width: 220px;" />
-          <input id="pi-input" placeholder="Message" style="padding: 8px; flex: 1;" />
+        <form
+          id="pi-form"
+          style="display: flex; gap: 8px; margin-bottom: 12px;"
+        >
+          <input
+            id="pi-name"
+            placeholder="Your name (required first message)"
+            style="padding: 8px; width: 220px;"
+          />
+          <input
+            id="pi-input"
+            placeholder="Message"
+            style="padding: 8px; flex: 1;"
+          />
           <button type="submit">Send</button>
         </form>
 
         <div id="pi-error" style="min-height: 20px; color: #b71c1c;"></div>
 
         <h3>Conversation</h3>
-        <div id="pi-messages" style="display: flex; flex-direction: column; gap: 10px;">Loading…</div>
+        <div
+          id="pi-messages"
+          style="display: flex; flex-direction: column; gap: 10px;"
+        >
+          Loading…
+        </div>
 
         <h3 style="margin-top: 20px;">Agent activity</h3>
         <div id="pi-events">Loading…</div>
@@ -375,14 +487,24 @@ app.post('/pi/:thread/send', async (c) => {
     content: input,
     at: Date.now(),
   })
-  state.events.push({ id: uid(), at: Date.now(), label: `${name} sent a message` })
+  state.events.push({
+    id: uid(),
+    at: Date.now(),
+    label: `${name} sent a message`,
+  })
   broadcast(state)
 
   try {
     const textForAgent = `Message from ${name}: ${input}`
     if (state.session.isStreaming) {
-      await state.session.sendUserMessage(textForAgent, { deliverAs: 'followUp' })
-      state.events.push({ id: uid(), at: Date.now(), label: 'Message queued as follow-up' })
+      await state.session.sendUserMessage(textForAgent, {
+        deliverAs: 'followUp',
+      })
+      state.events.push({
+        id: uid(),
+        at: Date.now(),
+        label: 'Message queued as follow-up',
+      })
       broadcast(state)
     } else {
       await state.session.sendUserMessage(textForAgent)
@@ -396,7 +518,13 @@ app.post('/pi/:thread/send', async (c) => {
       label: `Error: ${error instanceof Error ? error.message : 'unknown error'}`,
     })
     broadcast(state)
-    return c.json({ error: error instanceof Error ? error.message : 'Failed to send message' }, 500)
+    return c.json(
+      {
+        error:
+          error instanceof Error ? error.message : 'Failed to send message',
+      },
+      500
+    )
   }
 })
 
