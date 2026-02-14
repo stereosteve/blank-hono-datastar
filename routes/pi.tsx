@@ -6,7 +6,10 @@ import {
   createAgentSession,
   SessionManager,
   type AgentSession,
+  type ToolDefinition,
 } from '@mariozechner/pi-coding-agent'
+import { Type } from '@sinclair/typebox'
+import type { AgentMessage } from '@mariozechner/pi-agent-core'
 import { EventEmitter } from 'events'
 import { join } from 'path'
 import { Markdown } from '../components/Markdown'
@@ -39,6 +42,35 @@ type ThreadState = {
 }
 
 const threads = new Map<string, Promise<ThreadState>>()
+
+const getWeatherTool: ToolDefinition = {
+  name: 'get_weather',
+  label: 'Get Weather',
+  description: 'Get the current weather for a city',
+  parameters: Type.Object({
+    city: Type.String({ description: 'City name, e.g. Boston' }),
+  }),
+  execute: async (_toolCallId, params: any) => {
+    const conditions = ['sunny', 'cloudy', 'rainy', 'windy', 'snowy']
+    const condition = conditions[Math.floor(Math.random() * conditions.length)]
+    const temperatureF = Math.floor(Math.random() * 45) + 35
+
+    return {
+      content: [
+        {
+          type: 'text',
+          text: `Simulated weather for ${params.city}: ${temperatureF}°F and ${condition}.`,
+        },
+      ],
+      details: {
+        city: params.city,
+        condition,
+        temperatureF,
+        simulated: true,
+      },
+    }
+  },
+}
 
 function nowLabel(ts: number) {
   return new Date(ts).toLocaleTimeString()
@@ -77,7 +109,7 @@ function parseUserSenderAndMessage(text: string): {
 }
 
 function hydrateTimelineFromSession(state: ThreadState) {
-  for (const msg of state.session.messages as any[]) {
+  for (const msg of state.session.messages) {
     if (!msg) continue
 
     if (msg.role === 'user') {
@@ -123,6 +155,7 @@ async function createThreadState(threadId: string): Promise<ThreadState> {
 
   const { session } = await createAgentSession({
     cwd: process.cwd(),
+    customTools: [getWeatherTool],
     sessionManager: SessionManager.continueRecent(
       process.cwd(),
       threadSessionDir(threadId)
@@ -201,7 +234,7 @@ async function createThreadState(threadId: string): Promise<ThreadState> {
         break
       }
       case 'message_end': {
-        const message = event.message as any
+        const message = event.message
         if (message?.role !== 'assistant') break
 
         const finalContent = extractMessageText(message)
@@ -242,8 +275,9 @@ async function createThreadState(threadId: string): Promise<ThreadState> {
   return state
 }
 
-function extractMessageText(message: any): string {
-  const content = message?.content
+function extractMessageText(message: AgentMessage): string {
+  if (!('content' in message)) return ''
+  const { content } = message
   if (typeof content === 'string') return content
   if (!Array.isArray(content)) return ''
 
@@ -253,7 +287,7 @@ function extractMessageText(message: any): string {
       if (part.type === 'text') return part.text || ''
       if (part.type === 'thinking') return ''
       if (part.type === 'toolCall') {
-        return `\n[tool call: ${part.name}]\n`
+        return `\n[tool call: ${part.name}] ${JSON.stringify(part)}\n`
       }
       if (typeof part.text === 'string') return part.text
       return ''
@@ -402,7 +436,13 @@ const NamePromptView = ({
   )
 }
 
-const ThreadView = ({ thread, currentName }: { thread: string; currentName: string }) => {
+const ThreadView = ({
+  thread,
+  currentName,
+}: {
+  thread: string
+  currentName: string
+}) => {
   return (
     <Layout title={`pi/${thread}`}>
       <div
@@ -433,7 +473,11 @@ const ThreadView = ({ thread, currentName }: { thread: string; currentName: stri
           <button type="submit">Send</button>
         </form>
 
-        <div id="pi-error" style="min-height: 20px; color: #b71c1c;" data-text="$error"></div>
+        <div
+          id="pi-error"
+          style="min-height: 20px; color: #b71c1c;"
+          data-text="$error"
+        ></div>
 
         <h3>Conversation</h3>
         <div
@@ -468,7 +512,9 @@ app.post('/pi/:thread/name', async (c) => {
   const name = String(body?.name || '').trim()
 
   if (!name) {
-    return c.redirect(`/pi/${encodeURIComponent(thread)}?error=${encodeURIComponent('Name is required.')}`)
+    return c.redirect(
+      `/pi/${encodeURIComponent(thread)}?error=${encodeURIComponent('Name is required.')}`
+    )
   }
 
   setCookie(c, 'pi_user_name', name, {
