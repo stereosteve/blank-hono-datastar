@@ -20,7 +20,7 @@ type TimelineMessage = {
   id: string
   role: 'user' | 'assistant'
   sender: string
-  content: string
+  content: string | any[]
   streaming?: boolean
   at: number
 }
@@ -31,6 +31,17 @@ type TimelineEvent = {
   at: number
 }
 
+type ToolExecutionState = {
+  toolCallId: string
+  toolName: string
+  args?: any
+  status: 'busy' | 'finished'
+  partialResult?: any
+  result?: any
+  isError?: boolean
+  updatedAt: number
+}
+
 type ThreadState = {
   id: string
   emitter: EventEmitter
@@ -38,6 +49,7 @@ type ThreadState = {
   messages: TimelineMessage[]
   events: TimelineEvent[]
   participants: Set<string>
+  toolExecutions: Map<string, ToolExecutionState>
   currentAssistantId?: string
 }
 
@@ -51,6 +63,7 @@ const getWeatherTool: ToolDefinition = {
     city: Type.String({ description: 'City name, e.g. Boston' }),
   }),
   execute: async (_toolCallId, params: any) => {
+    await new Promise((r) => setTimeout(r, 3000))
     const conditions = ['sunny', 'cloudy', 'rainy', 'windy', 'snowy']
     const condition = conditions[Math.floor(Math.random() * conditions.length)]
     const temperatureF = Math.floor(Math.random() * 45) + 35
@@ -127,14 +140,36 @@ function hydrateTimelineFromSession(state: ThreadState) {
     }
 
     if (msg.role === 'assistant') {
-      const text = extractMessageText(msg)
-      if (!text.trim()) continue
+      const assistantContent = extractAssistantContent(msg)
+      if (typeof assistantContent === 'string' && !assistantContent.trim()) {
+        continue
+      }
+      if (Array.isArray(assistantContent) && assistantContent.length === 0) {
+        continue
+      }
       state.messages.push({
         id: uid(),
         role: 'assistant',
         sender: 'Pi',
-        content: text,
+        content: assistantContent,
         at: typeof msg.timestamp === 'number' ? msg.timestamp : Date.now(),
+      })
+    }
+
+    if (msg.role === 'toolResult') {
+      const toolCallId = String((msg as any).toolCallId || '')
+      if (!toolCallId) continue
+      state.toolExecutions.set(toolCallId, {
+        toolCallId,
+        toolName: String((msg as any).toolName || 'unknown'),
+        status: 'finished',
+        result: {
+          content: (msg as any).content,
+          details: (msg as any).details,
+        },
+        isError: Boolean((msg as any).isError),
+        updatedAt:
+          typeof msg.timestamp === 'number' ? msg.timestamp : Date.now(),
       })
     }
   }
@@ -169,6 +204,7 @@ async function createThreadState(threadId: string): Promise<ThreadState> {
     messages: [],
     events: [],
     participants: new Set(),
+    toolExecutions: new Map(),
   }
 
   hydrateTimelineFromSession(state)
@@ -192,20 +228,54 @@ async function createThreadState(threadId: string): Promise<ThreadState> {
           state.currentAssistantId = undefined
         }
         break
-      case 'tool_execution_start':
+      case 'tool_execution_start': {
+        state.toolExecutions.set(event.toolCallId, {
+          toolCallId: event.toolCallId,
+          toolName: event.toolName,
+          args: event.args,
+          status: 'busy',
+          updatedAt: Date.now(),
+        })
         state.events.push({
           id: uid(),
           at: Date.now(),
           label: `Tool start: ${event.toolName}`,
         })
         break
-      case 'tool_execution_end':
+      }
+      case 'tool_execution_update': {
+        const existing = state.toolExecutions.get(event.toolCallId)
+        state.toolExecutions.set(event.toolCallId, {
+          toolCallId: event.toolCallId,
+          toolName: event.toolName,
+          args: event.args,
+          status: 'busy',
+          partialResult: event.partialResult,
+          result: existing?.result,
+          isError: existing?.isError,
+          updatedAt: Date.now(),
+        })
+        break
+      }
+      case 'tool_execution_end': {
+        const existing = state.toolExecutions.get(event.toolCallId)
+        state.toolExecutions.set(event.toolCallId, {
+          toolCallId: event.toolCallId,
+          toolName: event.toolName,
+          args: existing?.args,
+          status: 'finished',
+          partialResult: existing?.partialResult,
+          result: event.result,
+          isError: event.isError,
+          updatedAt: Date.now(),
+        })
         state.events.push({
           id: uid(),
           at: Date.now(),
           label: `Tool end: ${event.toolName}${event.isError ? ' (error)' : ''}`,
         })
         break
+      }
       case 'message_update': {
         if (event.assistantMessageEvent.type !== 'text_delta') break
         const delta = event.assistantMessageEvent.delta
@@ -228,7 +298,8 @@ async function createThreadState(threadId: string): Promise<ThreadState> {
           (m) => m.id === state.currentAssistantId
         )
         if (msg) {
-          msg.content += delta
+          const currentText = assistantContentToText(msg.content)
+          msg.content = currentText + delta
           msg.streaming = true
         }
         break
@@ -237,17 +308,26 @@ async function createThreadState(threadId: string): Promise<ThreadState> {
         const message = event.message
         if (message?.role !== 'assistant') break
 
-        const finalContent = extractMessageText(message)
+        const finalContent = extractAssistantContent(message)
+        const finalText = assistantContentToText(finalContent)
         if (state.currentAssistantId) {
           const msg = state.messages.find(
             (m) => m.id === state.currentAssistantId
           )
           if (msg) {
-            msg.content = finalContent || msg.content
+            msg.content =
+              (Array.isArray(finalContent) && finalContent.length > 0) ||
+              (typeof finalContent === 'string' && finalContent.trim())
+                ? finalContent
+                : msg.content
             msg.streaming = false
           }
           state.currentAssistantId = undefined
-        } else if (finalContent.trim()) {
+        } else if (
+          Array.isArray(finalContent)
+            ? finalContent.length > 0
+            : finalText.trim()
+        ) {
           state.messages.push({
             id: uid(),
             role: 'assistant',
@@ -275,9 +355,15 @@ async function createThreadState(threadId: string): Promise<ThreadState> {
   return state
 }
 
-function extractMessageText(message: AgentMessage): string {
+function extractAssistantContent(message: AgentMessage): string | any[] {
   if (!('content' in message)) return ''
   const { content } = message
+  if (typeof content === 'string') return content
+  if (Array.isArray(content)) return content
+  return ''
+}
+
+function assistantContentToText(content: string | any[]): string {
   if (typeof content === 'string') return content
   if (!Array.isArray(content)) return ''
 
@@ -287,12 +373,215 @@ function extractMessageText(message: AgentMessage): string {
       if (part.type === 'text') return part.text || ''
       if (part.type === 'thinking') return ''
       if (part.type === 'toolCall') {
-        return `\n[tool call: ${part.name}] ${JSON.stringify(part)}\n`
+        return `\n[tool call: ${part.name}]\n`
       }
       if (typeof part.text === 'string') return part.text
       return ''
     })
     .join('')
+}
+
+function extractMessageText(message: AgentMessage): string {
+  return assistantContentToText(extractAssistantContent(message))
+}
+
+function parseMaybeJson(value: any): any {
+  if (value == null) return undefined
+  if (typeof value === 'object') return value
+  if (typeof value !== 'string') return undefined
+  try {
+    return JSON.parse(value)
+  } catch {
+    return undefined
+  }
+}
+
+function renderJson(value: any) {
+  if (value == null) return <div style="color: #777;">none</div>
+  return (
+    <pre style="margin: 6px 0 0; padding: 8px; background: #fafafa; border: 1px solid #eee; border-radius: 4px; white-space: pre-wrap;">
+      {JSON.stringify(value, null, 2)}
+    </pre>
+  )
+}
+
+function renderToolResult(result: any, isError?: boolean) {
+  if (!result) return <div style="color: #777;">No result yet.</div>
+
+  const content = Array.isArray(result?.content)
+    ? result.content
+        .map((part: any) =>
+          part?.type === 'text' ? String(part.text || '') : ''
+        )
+        .join('')
+        .trim()
+    : ''
+
+  return (
+    <div
+      style={`margin-top: 8px; padding: 8px; border: 1px solid ${isError ? '#ffcdd2' : '#d8ead8'}; background: ${isError ? '#ffebee' : '#f3fbf3'}; border-radius: 6px;`}
+    >
+      <div style="font-weight: 600; font-size: 13px;">
+        {isError ? 'Tool result (error)' : 'Tool result'}
+      </div>
+      {content ? (
+        <div style="white-space: pre-wrap; font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace; font-size: 12px; margin-top: 6px;">
+          {content}
+        </div>
+      ) : null}
+      {result?.details ? (
+        <div style="margin-top: 6px;">
+          <strong style="font-size: 12px;">details</strong>
+          {renderJson(result.details)}
+        </div>
+      ) : null}
+    </div>
+  )
+}
+
+function getToolExecutionForPart(state: ThreadState, part: any) {
+  const toolCallId = String(part?.id || '')
+  if (!toolCallId) return undefined
+  return state.toolExecutions.get(toolCallId)
+}
+
+function renderToolStatusBadge(
+  status: 'busy' | 'finished' | 'pending',
+  isError?: boolean
+) {
+  if (status === 'busy') {
+    return (
+      <span style="margin-left: 8px; font-size: 12px; color: #8a6d00;">
+        ⏳ busy
+      </span>
+    )
+  }
+  if (status === 'finished') {
+    return (
+      <span
+        style={`margin-left: 8px; font-size: 12px; color: ${isError ? '#b71c1c' : '#1b5e20'};`}
+      >
+        {isError ? '❌ finished (error)' : '✅ finished'}
+      </span>
+    )
+  }
+  return (
+    <span style="margin-left: 8px; font-size: 12px; color: #777;">
+      … pending
+    </span>
+  )
+}
+
+function renderWeatherToolCall(part: any, state: ThreadState) {
+  const args = parseMaybeJson(part.arguments) || {}
+  const partial = parseMaybeJson(part.partialJson) || {}
+  const execution = getToolExecutionForPart(state, part)
+
+  const city =
+    args.city || partial.city || execution?.args?.city || 'Unknown city'
+  const resultDetails = execution?.result?.details || {}
+  const temperature = resultDetails.temperatureF ?? partial.temperatureF
+  const condition = resultDetails.condition ?? partial.condition
+
+  const status: 'busy' | 'finished' | 'pending' = execution?.status || 'pending'
+
+  return (
+    <div style="margin-top: 8px; padding: 10px; border: 1px solid #d6e9ff; background: #f2f8ff; border-radius: 6px;">
+      <div style="font-weight: 600;">
+        🌤️ Weather tool
+        {renderToolStatusBadge(status, execution?.isError)}
+      </div>
+      <div style="font-size: 13px; color: #2c3e50; margin-top: 4px;">
+        City: <strong>{city}</strong>
+        {typeof temperature === 'number' ? ` • ${temperature}°F` : ''}
+        {condition ? ` • ${condition}` : ''}
+      </div>
+      {execution?.status === 'busy' && execution.partialResult
+        ? renderToolResult(execution.partialResult)
+        : null}
+      {execution?.status === 'finished'
+        ? renderToolResult(execution.result, execution.isError)
+        : null}
+    </div>
+  )
+}
+
+function renderGenericToolCall(part: any, state: ThreadState) {
+  const execution = getToolExecutionForPart(state, part)
+  const status: 'busy' | 'finished' | 'pending' = execution?.status || 'pending'
+
+  return (
+    <details style="margin-top: 8px; border: 1px solid #ddd; border-radius: 6px; padding: 8px; background: #fff;">
+      <summary style="cursor: pointer;">
+        Tool: <strong>{part.name || 'unknown'}</strong>
+        {renderToolStatusBadge(status, execution?.isError)}
+      </summary>
+      <div style="margin-top: 8px; font-size: 13px;">
+        <div>
+          <strong>Arguments</strong>
+          {renderJson(parseMaybeJson(part.arguments) ?? part.arguments)}
+        </div>
+        <div style="margin-top: 8px;">
+          <strong>partialJson</strong>
+          {renderJson(parseMaybeJson(part.partialJson) ?? part.partialJson)}
+        </div>
+        {execution?.status === 'busy' && execution.partialResult ? (
+          <div style="margin-top: 8px;">
+            {renderToolResult(execution.partialResult)}
+          </div>
+        ) : null}
+        {execution?.status === 'finished' ? (
+          <div style="margin-top: 8px;">
+            {renderToolResult(execution.result, execution.isError)}
+          </div>
+        ) : null}
+      </div>
+    </details>
+  )
+}
+
+function renderAssistantContent(content: string | any[], state: ThreadState) {
+  if (typeof content === 'string') {
+    return <Markdown content={content} />
+  }
+
+  if (!Array.isArray(content)) {
+    return <div style="white-space: pre-wrap;">{String(content || '')}</div>
+  }
+
+  return (
+    <div style="display: flex; flex-direction: column; gap: 8px;">
+      {content.map((part: any, index: number) => {
+        if (!part) return <div key={`part-${index}`}></div>
+        if (part.type === 'text') {
+          return <Markdown key={`part-${index}`} content={part.text || ''} />
+        }
+        if (part.type === 'thinking') return null
+        if (part.type === 'toolCall') {
+          if (part.name === 'get_weather') {
+            return (
+              <div key={`part-${index}`}>
+                {renderWeatherToolCall(part, state)}
+              </div>
+            )
+          }
+          return (
+            <div key={`part-${index}`}>
+              {renderGenericToolCall(part, state)}
+            </div>
+          )
+        }
+        if (typeof part.text === 'string') {
+          return (
+            <div key={`part-${index}`} style="white-space: pre-wrap;">
+              {part.text}
+            </div>
+          )
+        }
+        return <div key={`part-${index}`}>{renderJson(part)}</div>
+      })}
+    </div>
+  )
 }
 
 function renderMessages(state: ThreadState) {
@@ -313,9 +602,9 @@ function renderMessages(state: ThreadState) {
               {m.streaming ? ' • typing…' : ''}
             </div>
             {m.role === 'assistant' ? (
-              <Markdown content={m.content} />
+              renderAssistantContent(m.content, state)
             ) : (
-              <div style="white-space: pre-wrap;">{m.content}</div>
+              <div style="white-space: pre-wrap;">{String(m.content)}</div>
             )}
           </div>
         ))
